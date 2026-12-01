@@ -21,6 +21,7 @@ esp32:
     type: esp-idf
 
 logger:
+    level: DEBUG
 
 api:
   encryption:
@@ -46,7 +47,12 @@ captive_portal:
 
 substitutions:
   steps_per_unit: "23200.0"   # 20000 stepper steps = 1 HA "unit" — tweak this one value to change resolution
-    
+
+# ---------------- Auto Off Report to HA ----------------
+text_sensor:
+  - platform: template
+    name: "Auto Power Off"
+    id: auto_off  
 
 globals:
   - id: homing_active
@@ -74,6 +80,26 @@ globals:
     restore_value: no
     initial_value: 'false'
 
+
+cover:
+  - platform: template
+    name: "Projector Screen"
+    has_position: true
+    lambda: |-
+      return id(screen_position_percent).state / 100.0f;
+    open_action:  # Cancel any previous action need to takw into consideration
+      - number.set:
+          id: screen_target_position
+          value: 0
+    close_action:
+      - number.set:
+          id: screen_target_position
+          value: 11
+    stop_action:
+      - number.set:
+          id: screen_target_position
+          value: 8
+
 interval:
   - interval: 1s
     then:
@@ -88,11 +114,23 @@ interval:
 # --- Optional: Manual Enable Switch (mirrors enable pin) ---
 switch:
   - platform: gpio
+    id: stepper_enable
     name: "Stepper Enable"
     pin:
       number: GPIO25
       mode:
         output: true
+        pulldown: true
+      inverted: true
+
+    on_turn_on:
+      - script.execute: power_off_timer   # start the idle clock as soon as power comes on
+  
+    on_turn_off:
+      then:
+        - stepper.set_target:
+                id: cl86y_motor
+                target: !lambda 'return id(cl86y_motor).current_position;'
   - platform: gpio
     id: main_power_switch
     name: "Main Power"
@@ -104,14 +142,25 @@ switch:
     restore_mode: ALWAYS_OFF
     on_turn_on:
       - script.execute: power_off_timer   # start the idle clock as soon as power comes on
-
+    on_turn_off:
+      then:
+        - stepper.set_target:
+                id: cl86y_motor
+                target: !lambda 'return id(cl86y_motor).current_position;'
+        
 script:
   - id: power_off_timer
     mode: restart          # calling execute while it's already running just resets the delay
     then:
+      - text_sensor.template.publish:
+          id: auto_off
+          state: "Auto OFF in 10min"
       - delay: 10min
       - logger.log: "⏱️ 10 min idle — turning off Main Power"
       - switch.turn_off: main_power_switch
+      - text_sensor.template.publish:
+          id: auto_off
+          state: "Turned OFF"
       
 
     
@@ -123,9 +172,9 @@ stepper:
       number: GPIO26
       inverted: true
     
-    max_speed: 1000 steps/s
-    acceleration: 2000
-    deceleration: 2000
+    max_speed: 2000 steps/s
+    acceleration: 500
+    deceleration: 500
 
 
 # ---------------- LIMIT SWITCH ----------------
@@ -137,8 +186,10 @@ binary_sensor:
       number: GPIO12
       mode: INPUT_PULLUP
       inverted: true
+    filters:  
+      - delayed_on: 50ms
+      - delayed_off: 50ms
     on_press:
-      - logger.log: "limit hit time"
       - script.execute: power_off_timer
       - if:
           condition:
@@ -157,46 +208,47 @@ binary_sensor:
             - stepper.set_target:
                 id: cl86y_motor
                 target: 500
+            - delay: 5s
             - stepper.report_position:
                 id: cl86y_motor
                 position: 0
+            - stepper.set_speed:
+                id: cl86y_motor
+                speed: 2000 steps/s 
+                
             # Zero the pulse-sensor position to match the stepper's zero
             - lambda: |-
                 // Zero everything that tracks position immediately — don't wait on the save-on-stop interval
                 id(saved_step_position) = 0;
+                
                 id(net_pulse_position) = 0;
                 id(last_pulse_total) = id(sensor_pulse_total).state;
                 id(net_screen_pulses).publish_state(0);
+                
+            - number.set: 
+                id: screen_target_position
+                value: 0                
             - globals.set:
                 id: homing_active
                 value: 'false'
           else:
-            - logger.log: "⚠️ Limit switch hit unexpectedly — safety stop + resync"
             - globals.set:
                 id: move_direction
                 value: '0'
             - stepper.set_target:
                 id: cl86y_motor
                 target: !lambda 'return id(cl86y_motor).current_position;'
-            - stepper.report_position:
-                id: cl86y_motor
-                position: 0
-            # Zero the pulse-sensor position to match the stepper's zero
-            - lambda: |-
-                // Zero everything that tracks position immediately — don't wait on the save-on-stop interval
-                id(saved_step_position) = 0;
-                id(net_pulse_position) = 0;
-                id(last_pulse_total) = id(sensor_pulse_total).state;
-                id(net_screen_pulses).publish_state(0);
-            - globals.set:
-                id: move_direction
-                value: '1'          # backing off is a positive/up move
-            - stepper.set_target:
-                id: cl86y_motor
-                target: 500
-            - globals.set:
-                id: homing_active
-                value: 'false'
+            - logger.log: "⚠️ Limit switch hit unexpectedly — safety stop + resync"
+            - homeassistant.action:
+                action: notify.persistent_notification
+                data:
+                  message: "⚠️ Limit switch hit unexpectedly!"
+                  title: "Screen Controller Alert"
+            - homeassistant.service:
+                service: notify.mobile_app_brandons_iphone
+                data:
+                  title: "ESPHome Alert"
+                  message: "🧑‍💻➡️🤡 Projector Screen Has Hit Limit Unexpectedly!"
 
 # ---------------- HOME / STOP BUTTONS ----------------
 button:
@@ -211,12 +263,16 @@ button:
       - globals.set:
           id: move_direction
           value: '-1'
+      - stepper.set_speed:
+          id: cl86y_motor
+          speed: 800 steps/s 
       - stepper.set_target:
           id: cl86y_motor
           target: -30000
 
   - platform: template
     name: "Stop Screen"
+    id: stop_screen
     on_press:
       - script.execute: power_off_timer
       - logger.log: "🛑 Stop requested"
@@ -234,6 +290,7 @@ button:
 number:
   - platform: template
     name: "Screen Target Position"
+    id: screen_target_position
     unit_of_measurement: "units"
     min_value: 0
     max_value: 11
@@ -244,7 +301,8 @@ number:
       - script.execute: power_off_timer
       - if:
           condition:
-            lambda: 'return !id(homing_active);'
+            lambda: |-
+              return !id(homing_active) && id(main_power_switch).state && id(stepper_enable).state;
           then:
             - lambda: |-
                 int32_t target_steps = (int32_t) round(x * $steps_per_unit);
@@ -266,6 +324,18 @@ sensor:
     lambda: |-
       return id(cl86y_motor).current_position / $steps_per_unit;
 
+  - platform: template
+    name: "Screen Position Percent"
+    id: screen_position_percent
+    unit_of_measurement: "%"
+    state_class: "measurement"
+    update_interval: 500ms
+    accuracy_decimals: 0
+    lambda: |-
+      float percent = (id(cl86y_motor).current_position / $steps_per_unit) / 11 * 100.0;
+      return clamp(100.0f - percent, 0.0f, 100.0f);
+    # return clamp(percent, 0.0f, 100.0f);
+
   - platform: pulse_counter
     id: raw_pulse_rate
     pin:
@@ -273,7 +343,7 @@ sensor:
       mode: INPUT_PULLUP
       inverted: true
     name: "Sensor Pulse Rate"
-    update_interval: 1s
+    update_interval: 50ms
     accuracy_decimals: 0
     unit_of_measurement: "pulses"
     internal: true             # set to false if you want the raw rate visible too

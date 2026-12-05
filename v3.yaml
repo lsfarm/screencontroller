@@ -12,7 +12,7 @@ esphome:
           position: !lambda 'return id(saved_step_position);'
       - stepper.set_target:
           id: cl86y_motor
-          target: !lambda 'return id(saved_step_position);'    
+          target: !lambda 'return id(saved_step_position);'
 esp32:
   variant: esp32
   framework:
@@ -32,8 +32,8 @@ wifi:
     password: "XND3kKHw7ynY"
 web_server:
   port: 80    
-captive_portal:
-
+captive_portal:  
+  
 # ---------------- Stepper Module -------------------
 stepper:
   - platform: a4988
@@ -49,7 +49,7 @@ stepper:
 
 # ---------------- Variables Defined ----------------
 substitutions:  # 20000 stepper steps = 1 HA "unit" — tweak this one value to change resolution
-  steps_per_unit: "23200.0"   
+  steps_per_unit: "23200.0"
 globals:
   - id: homing_active
     type: bool
@@ -107,7 +107,10 @@ script:
 text_sensor:
   - platform: template
     name: "Auto Power Off"
-    id: auto_off    
+    id: auto_off
+  - platform: template
+    name: "Homing Status"
+    id: homing_status
 cover:
   - platform: template
     name: "Projector Screen"
@@ -167,6 +170,9 @@ button:
   - platform: template
     name: "Home Screen"
     on_press:
+      - text_sensor.template.publish:
+          id: homing_status
+          state: "Requested"
       - script.execute: power_off_timer
       - logger.log: "Starting homing routine"
       - globals.set:
@@ -177,10 +183,7 @@ button:
           value: '-1'
       - stepper.set_speed:
           id: cl86y_motor
-          speed: 400 steps/s 
-      - stepper.set_deceleration:
-          id: cl86y_motor
-          deceleration: 20000 steps/s^2
+          speed: 500 steps/s
       - stepper.set_target:
           id: cl86y_motor
           target: -30000
@@ -220,33 +223,33 @@ binary_sensor:
             lambda: 'return id(homing_active);'
           then:
             - logger.log: "🏠 HOME reached"
+            - text_sensor.template.publish:
+                id: homing_status
+                state: "Started"
             - globals.set:
                 id: move_direction
                 value: '0'
-            - wait_until:
-                condition:
-                  lambda: 'return id(cl86y_motor).current_position == id(cl86y_motor).target_position;'
-                timeout: 2s      
-            - stepper.set_deceleration:
+            - stepper.set_target:
                 id: cl86y_motor
-                deceleration: 500 steps/s^2     # restore normal
-            - stepper.set_speed:
-                id: cl86y_motor
-                speed: 800 steps/s
+                target: !lambda 'return id(cl86y_motor).current_position;'
+            - globals.set:
+                id: move_direction
+                value: '1'          # backing off is a positive/up move
             - stepper.set_target:
                 id: cl86y_motor
                 target: 500
-            - wait_until:
-                condition:
-                  lambda: 'return id(cl86y_motor).current_position == 500;'
-                timeout: 5s
+            - delay: 5s
             - stepper.report_position:
                 id: cl86y_motor
                 position: 0
             - stepper.set_speed:
                 id: cl86y_motor
-                speed: 2000 steps/s
-                
+                speed: 2000 steps/s 
+            #- wait_until:
+            #    condition:
+            #      lambda: 'return id(cl86y_motor).current_position == id(cl86y_motor).target_position;'
+            #    timeout: 2s      
+             
             # Zero the pulse-sensor position to match the stepper's zero
             - lambda: |-
                 // Zero everything that tracks position immediately — don't wait on the save-on-stop interval
@@ -254,14 +257,16 @@ binary_sensor:
                 
                 id(net_pulse_position) = 0;
                 id(last_pulse_total) = id(sensor_pulse_total).state;
-                id(net_screen_pulses).publish_state(0);
-                
+                id(net_screen_pulses).publish_state(0);    
             - number.set: 
                 id: screen_target_position
                 value: 0                
             - globals.set:
                 id: homing_active
                 value: 'false'
+            - text_sensor.template.publish:
+                id: homing_status
+                state: "Completed"
           else:
             - globals.set:
                 id: move_direction
@@ -269,6 +274,9 @@ binary_sensor:
             - stepper.set_target:
                 id: cl86y_motor
                 target: !lambda 'return id(cl86y_motor).current_position;'
+            - text_sensor.template.publish:
+                id: homing_status
+                state: "Error"
             - logger.log: "⚠️ Limit switch hit unexpectedly — safety stop + resync"
             - homeassistant.action:
                 action: notify.persistent_notification
